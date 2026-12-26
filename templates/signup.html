@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ cafe_name }} VIP Club</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-amber-50 text-stone-800">
+  <main class="mx-auto max-w-md px-4 py-8">
+    <p class="text-center text-sm font-semibold uppercase tracking-widest text-amber-700">{{ cafe_name }}</p>
+
+    {% if success %}
+    <!-- Confirmation screen -->
+    <section class="mt-4 rounded-2xl bg-white p-6 text-center shadow">
+      <h1 class="text-2xl font-bold">You're in, {{ customer_name }}!</h1>
+      <p class="mt-2 text-stone-600">Show this code on your next visit to get 10% off.</p>
+      <p class="mt-6 rounded-xl border-2 border-dashed border-amber-600 bg-amber-50 py-4 text-3xl font-extrabold tracking-widest text-amber-800">{{ coupon_code }}</p>
+      <p class="mt-4 text-sm text-stone-500">Take a screenshot to keep it handy.</p>
+    </section>
+
+    {% else %}
+    <!-- Signup form -->
+    <h1 class="mt-3 text-center text-2xl font-bold">Join our VIP Club &mdash; Get 10% Off Your Next Visit</h1>
+
+    {% if error %}
+    <p role="alert" class="mt-4 rounded-lg bg-red-100 px-4 py-3 text-sm text-red-800">{{ error }}</p>
+    {% endif %}
+
+    <form method="post" action="/{{ cafe_slug }}/register" class="mt-6 space-y-4 rounded-2xl bg-white p-6 shadow">
+      <label class="block">
+        <span class="text-sm font-medium">Name</span>
+        <input type="text" name="name" value="{{ form.name }}" required maxlength="80" autocomplete="name"
+               class="mt-1 w-full rounded-lg border border-stone-300 px-3 py-3 focus:border-amber-600 focus:outline-none">
+      </label>
+
+      <label class="block">
+        <span class="text-sm font-medium">WhatsApp Number</span>
+        <input type="tel" name="whatsapp_number" value="{{ form.whatsapp_number }}" required
+               inputmode="numeric" autocomplete="tel-national" maxlength="10"
+               pattern="[6-9][0-9]{9}" title="Enter a 10-digit mobile number starting with 6, 7, 8 or 9"
+               placeholder="9876543210"
+               class="mt-1 w-full rounded-lg border border-stone-300 px-3 py-3 focus:border-amber-600 focus:outline-none">
+      </label>
+
+      <label class="block">
+        <span class="text-sm font-medium">Date of Birth <span class="font-normal text-stone-500">(optional)</span></span>
+        <input type="date" name="birthday" value="{{ form.birthday }}" min="{{ min_birthday }}" max="{{ max_birthday }}"
+               class="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-3 focus:border-amber-600 focus:outline-none">
+      </label>
+
+      <label class="block">
+        <span class="text-sm font-medium">Email <span class="font-normal text-stone-500">(optional)</span></span>
+        <input type="email" name="email" value="{{ form.email }}" maxlength="254" autocomplete="email"
+               class="mt-1 w-full rounded-lg border border-stone-300 px-3 py-3 focus:border-amber-600 focus:outline-none">
+      </label>
+
+      <label class="block">
+        <span class="text-sm font-medium">Gender <span class="font-normal text-stone-500">(optional)</span></span>
+        <select name="gender"
+                class="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-3 focus:border-amber-600 focus:outline-none">
+          <option value="">{{ no_gender }}</option>
+          {% for option in genders %}
+          <option value="{{ option }}" {% if form.gender == option %}selected{% endif %}>{{ option }}</option>
+          {% endfor %}
+        </select>
+      </label>
+
+      <label class="flex items-start gap-2 text-sm text-stone-600">
+        <input type="checkbox" name="consent" value="yes" required class="mt-0.5 h-4 w-4 accent-amber-700">
+        <span>I agree to receive exclusive offers on WhatsApp</span>
+      </label>
+
+      <button type="submit" class="w-full rounded-lg bg-amber-700 py-3 font-semibold text-white active:bg-amber-800">
+        Get my 10% off
+      </button>
+    </form>
+    {% endif %}
+
+    <p class="mt-6 text-center text-xs text-stone-500">
+      <a href="/{{ cafe_slug }}/unsubscribe" class="underline">Unsubscribe from offers</a>
+    </p>
+  </main>
+</body>
+</html>
