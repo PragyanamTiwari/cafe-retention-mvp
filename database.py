@@ -5,21 +5,30 @@ so they sort correctly as plain text and "today" means today in India, wherever
 the server runs.
 """
 
+import calendar
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).with_name(".env"))
+
 IST = ZoneInfo("Asia/Kolkata")
 
-# Keep the database next to this file, whatever folder the app is started from.
-DB_PATH = Path(__file__).with_name("cafe_retention.db")
+# Set DB_PATH to store the database elsewhere, e.g. on a Render persistent disk:
+# /var/data/cafe_retention.db. A relative path starts from this folder, so the
+# default sits next to this file whatever folder the app is started from.
+DB_PATH = Path(__file__).parent / (os.getenv("DB_PATH") or "cafe_retention.db")
 
 
 @contextmanager
 def get_connection():
     """Open a connection, commit on success (roll back on error), then close."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row  # lets us turn rows into dicts
     try:
@@ -82,11 +91,14 @@ def init_db():
 
 
 def add_or_update_customer(
-    cafe_slug, name, whatsapp_number, birthday=None, email=None, gender=None
+    cafe_slug, name, whatsapp_number, birthday=None, email=None, gender=None,
+    update_details=True, record_visit=True,
 ):
-    """Record a visit. Returns "new" or "returning".
+    """Add a customer or update an existing one. Returns "new" or "returning".
 
-    For a returning customer, any empty value keeps the stored one.
+    For a returning customer:
+      - record_visit sets last_visit to now.
+      - update_details saves the new details (empty values keep the stored ones).
     Their opted_in choice is never changed here (see set_opted_in).
     """
     now = _now()
@@ -108,18 +120,23 @@ def add_or_update_customer(
         if cursor.rowcount == 1:
             return "new"
 
-        conn.execute(
-            """
-            UPDATE customers
-            SET last_visit = ?,
-                name       = COALESCE(NULLIF(?, ''), name),
-                birthday   = COALESCE(?, birthday),
-                email      = COALESCE(?, email),
-                gender     = COALESCE(?, gender)
-            WHERE cafe_slug = ? AND whatsapp_number = ?
-            """,
-            (now, name, birthday, email, gender, cafe_slug, whatsapp_number),
-        )
+        if record_visit:
+            conn.execute(
+                "UPDATE customers SET last_visit = ? WHERE cafe_slug = ? AND whatsapp_number = ?",
+                (now, cafe_slug, whatsapp_number),
+            )
+        if update_details:
+            conn.execute(
+                """
+                UPDATE customers
+                SET name     = COALESCE(NULLIF(?, ''), name),
+                    birthday = COALESCE(?, birthday),
+                    email    = COALESCE(?, email),
+                    gender   = COALESCE(?, gender)
+                WHERE cafe_slug = ? AND whatsapp_number = ?
+                """,
+                (name, birthday, email, gender, cafe_slug, whatsapp_number),
+            )
         return "returning"
 
 
@@ -132,14 +149,14 @@ def set_opted_in(cafe_slug, whatsapp_number, opted_in):
         )
 
 
-def _find_opted_in(cafe_slug, condition=None, value=None):
+def _find_opted_in(cafe_slug, condition=None, *values):
     """Run a query over opted-in customers, optionally for a single cafe."""
     # `condition` is always a fixed string from this file, never user input.
     query = "SELECT * FROM customers WHERE opted_in = 1"
     params = []
     if condition is not None:
         query += f" AND {condition}"
-        params.append(value)
+        params.extend(values)
     if cafe_slug is not None:
         query += " AND cafe_slug = ?"
         params.append(cafe_slug)
@@ -150,9 +167,12 @@ def _find_opted_in(cafe_slug, condition=None, value=None):
 
 def get_birthdays_today(cafe_slug=None):
     """Opted-in customers whose birthday month and day match today."""
-    today = today_ist().strftime("%m-%d")
+    today = today_ist()
+    month_day = today.strftime("%m-%d")
+    # In non-leap years, 29 February birthdays are celebrated on 28 February.
+    extra = "02-29" if month_day == "02-28" and not calendar.isleap(today.year) else month_day
     # Characters 6-10 of YYYY-MM-DD are MM-DD.
-    return _find_opted_in(cafe_slug, "substr(birthday, 6, 5) = ?", today)
+    return _find_opted_in(cafe_slug, "substr(birthday, 6, 5) IN (?, ?)", month_day, extra)
 
 
 def get_inactive_customers(days=14, cafe_slug=None):
@@ -179,6 +199,16 @@ def was_reminder_sent(customer_id, kind, mode, since):
             WHERE customer_id = ? AND kind = ? AND mode = ? AND sent_at >= ?
             """,
             (customer_id, kind, mode, since),
+        ).fetchone()
+    return row is not None
+
+
+def was_any_reminder_sent(customer_id, mode, since):
+    """True if this customer got a reminder of any kind since `since`."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM reminder_log WHERE customer_id = ? AND mode = ? AND sent_at >= ?",
+            (customer_id, mode, since),
         ).fetchone()
     return row is not None
 

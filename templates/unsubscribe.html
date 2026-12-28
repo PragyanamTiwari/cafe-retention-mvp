@@ -26,8 +26,8 @@
     <form method="post" action="/{{ cafe_slug }}/unsubscribe" class="mt-6 space-y-4 rounded-2xl bg-white p-6 shadow">
       <label class="block">
         <span class="text-sm font-medium">WhatsApp Number</span>
-        <input type="tel" name="whatsapp_number" required inputmode="numeric" autocomplete="tel-national"
-               maxlength="10" pattern="[6-9][0-9]{9}" title="Enter your 10-digit mobile number"
+        <input type="tel" name="whatsapp_number" required inputmode="tel" autocomplete="tel"
+               maxlength="20" pattern="\s*(\+?91[\s\-]*|0)?[6-9]([\s\-]*[0-9]){9}\s*" title="Enter your 10-digit mobile number"
                placeholder="9876543210"
                class="mt-1 w-full rounded-lg border border-stone-300 px-3 py-3 focus:border-amber-600 focus:outline-none">
       </label>

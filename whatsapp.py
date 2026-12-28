@@ -22,9 +22,11 @@ def normalize_phone_number(number: str) -> str:
     """Return the number as digits with country code, e.g. 919876543210.
 
     Strips spaces, dashes and a leading "+". A 10-digit number is assumed to be
-    Indian and gets the prefix 91.
+    Indian and gets the prefix 91; so is an 11-digit number starting with 0.
     """
     cleaned = number.replace(" ", "").replace("-", "").removeprefix("+")
+    if len(cleaned) == 11 and cleaned.startswith("0"):
+        cleaned = cleaned[1:]
     if len(cleaned) == 10:
         cleaned = "91" + cleaned
     return cleaned
@@ -89,15 +91,16 @@ def _send_live_message(to_number: str, template_name: str, message_text: str) ->
             timeout=10,
         )
         response.raise_for_status()
+        reply = response.json()
     except httpx.HTTPStatusError as error:
         # Meta explains what was wrong in the response body.
         return {"status": "failed", "to": to_number, "error": error.response.text}
-    except httpx.HTTPError as error:
-        # Network problems and timeouts.
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+        # Network problems, timeouts, bad settings, or a reply that isn't JSON.
         return {"status": "failed", "to": to_number, "error": str(error)}
 
     # "sent" means Meta accepted the request; delivery is not confirmed yet.
-    return {"status": "sent", "to": to_number, "response": response.json()}
+    return {"status": "sent", "to": to_number, "response": reply}
 
 
 def get_mode() -> str:
@@ -116,4 +119,6 @@ def send_whatsapp_message(to_number: str, template_name: str, message_text: str)
     if mode == "live":
         return _send_live_message(to_number, template_name, message_text)
 
-    raise ValueError(f"WHATSAPP_MODE must be 'mock' or 'live', not {mode!r}")
+    # A typo in the setting must not crash signups or look like a successful send.
+    error = f"WHATSAPP_MODE must be 'mock' or 'live', not {mode!r}"
+    return {"status": "failed", "to": to_number, "error": error}

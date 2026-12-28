@@ -17,7 +17,7 @@ OUTPUT_DIR = PROJECT_DIR / "output_qr"
 
 def cafe_slug_type(value: str) -> str:
     """Accept only the slugs main.py serves, so we never print a dead QR code."""
-    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", value):
+    if value in ("docs", "redoc") or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", value):
         raise argparse.ArgumentTypeError(
             "use lowercase letters, numbers and single hyphens, e.g. brew-house"
         )
@@ -28,6 +28,9 @@ def make_qr(cafe_slug: str):
     """Save the QR code PNG and return (file path, encoded URL)."""
     load_dotenv(PROJECT_DIR / ".env")
     base_url = (os.getenv("BASE_URL") or "http://127.0.0.1:8000").rstrip("/")
+    # Without http(s):// a phone may treat the code as plain text, not a link.
+    if not re.match(r"https?://", base_url, re.IGNORECASE):
+        raise ValueError(f"BASE_URL must start with http:// or https://, not {base_url!r}")
     url = f"{base_url}/{cafe_slug}"
 
     qr = qrcode.QRCode(
@@ -50,7 +53,10 @@ def main():
     parser.add_argument("cafe_slug", type=cafe_slug_type, help="e.g. brew-house")
     args = parser.parse_args()
 
-    path, url = make_qr(args.cafe_slug)
+    try:
+        path, url = make_qr(args.cafe_slug)
+    except ValueError as error:
+        parser.error(str(error))
     print(f"Saved:   {path}")
     print(f"Encodes: {url}")
 
