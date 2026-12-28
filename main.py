@@ -275,6 +275,9 @@ def register(
         if consent != "yes":
             raise ValueError("Please tick the box to agree to receive offers.")
         customer = clean_customer(name, whatsapp_number, birthday, email, gender)
+        # Required on the signup form; CSV imports may still leave it blank.
+        if not customer["birthday"]:
+            raise ValueError("Please enter your date of birth.")
     except ValueError as error:
         return render_signup(request, cafe_slug, status_code=400, error=str(error), form=form)
 

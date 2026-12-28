@@ -37,15 +37,15 @@
       <label class="block">
         <span class="text-sm font-medium">WhatsApp Number</span>
         <input type="tel" name="whatsapp_number" value="{{ form.whatsapp_number }}" required
-               inputmode="tel" autocomplete="tel" maxlength="20"
-               pattern="\s*(\+?91[\s\-]*|0)?[6-9]([\s\-]*[0-9]){9}\s*" title="Enter a 10-digit mobile number starting with 6, 7, 8 or 9"
+               inputmode="numeric" autocomplete="tel-national" minlength="10" maxlength="10"
+               pattern="[0-9]{10}" title="Enter your 10-digit mobile number"
                placeholder="9876543210"
                class="mt-1 w-full rounded-lg border border-stone-300 px-3 py-3 focus:border-amber-600 focus:outline-none">
       </label>
 
       <label class="block">
-        <span class="text-sm font-medium">Date of Birth <span class="font-normal text-stone-500">(optional)</span></span>
-        <input type="date" name="birthday" value="{{ form.birthday }}" min="{{ min_birthday }}" max="{{ max_birthday }}"
+        <span class="text-sm font-medium">Date of Birth <span class="text-red-600">*</span></span>
+        <input type="date" name="birthday" value="{{ form.birthday }}" required min="{{ min_birthday }}" max="{{ max_birthday }}"
                class="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-3 focus:border-amber-600 focus:outline-none">
       </label>
 
@@ -81,5 +81,6 @@
       <a href="/{{ cafe_slug }}/unsubscribe" class="underline">Unsubscribe from offers</a>
     </p>
   </main>
+  {% include "phone_script.html" %}
 </body>
 </html>

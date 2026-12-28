@@ -80,7 +80,8 @@ def sent(monkeypatch):
 
 
 def register(client, slug="demo-cafe", **changes):
-    form = {"name": "Asha", "whatsapp_number": PHONE, "consent": "yes", **changes}
+    form = {"name": "Asha", "whatsapp_number": PHONE, "birthday": "1995-04-12",
+            "consent": "yes", **changes}
     return client.post(f"/{slug}/register", data=form)
 
 
@@ -148,10 +149,35 @@ def test_date_picker_limits_match_server_limits(client):
     assert f'max="{dob(13)}"' in html
 
 
-def test_phone_inputs_allow_plus91_and_spaces(client):
-    """The server accepts '+91 98765 43210', so the browser form should too."""
+def test_phone_inputs_hold_exactly_ten_digits(client):
     for url in ("/demo-cafe", "/demo-cafe/unsubscribe"):
-        assert 'maxlength="10"' not in client.get(url).text, url
+        html = client.get(url).text
+        for expected in ('minlength="10"', 'maxlength="10"', 'inputmode="numeric"',
+                         'pattern="[0-9]{10}"', 'addEventListener("paste"',
+                         'addEventListener("input"'):
+            assert expected in html, (url, expected)
+
+
+def test_date_of_birth_is_marked_required(client):
+    html = client.get("/demo-cafe").text
+    field = html[html.index("Date of Birth"):html.index('name="email"')]
+    assert "*" in field and " required " in field and "optional" not in field.split("Email")[0]
+
+
+@pytest.mark.parametrize("value", ["", "   ", None])
+def test_missing_date_of_birth_is_rejected(client, sent, value):
+    form = {"name": "Asha", "whatsapp_number": PHONE, "consent": "yes"}
+    if value is not None:  # None means the field is not sent at all
+        form["birthday"] = value
+    response = client.post("/demo-cafe/register", data=form)
+    assert response.status_code == 400
+    assert "Please enter your date of birth." in response.text
+    assert rows() == [] and sent == []
+
+
+def test_csv_import_still_allows_a_blank_date_of_birth(client):
+    response = import_csv(client, f"name,whatsapp_number,birthday\nAsha,{PHONE},\n")
+    assert response.json()["imported"] == 1
 
 
 # ---------- Registration ----------
@@ -245,8 +271,8 @@ def test_valid_ages_are_accepted(client, years):
 
 
 def test_optional_fields_blank(client):
-    assert register(client, birthday="", email="", gender="").status_code == 200
-    assert (rows()[0]["birthday"], rows()[0]["email"], rows()[0]["gender"]) == (None, None, None)
+    assert register(client, email="", gender="").status_code == 200
+    assert (rows()[0]["email"], rows()[0]["gender"]) == (None, None)
 
 
 def test_optional_fields_filled(client):

@@ -1,0 +1,33 @@
+<!-- Keeps the WhatsApp number field to a 10-digit Indian mobile number. -->
+<script>
+  (function () {
+    var field = document.querySelector('input[name="whatsapp_number"]');
+    if (!field) return;
+
+    // Digits only, without a leading 91 (12 digits) or 0 (11 digits).
+    function tenDigits(text) {
+      var digits = text.replace(/\D/g, "");
+      if (digits.length === 12 && digits.indexOf("91") === 0) digits = digits.slice(2);
+      else if (digits.length === 11 && digits.charAt(0) === "0") digits = digits.slice(1);
+      return digits.slice(0, 10);
+    }
+
+    // The browser applies maxlength before this script can see the text, which
+    // would cut "+91 98765 43210" short. tenDigits() enforces the limit instead;
+    // the maxlength in the HTML still applies if JavaScript is off.
+    field.removeAttribute("maxlength");
+
+    // A whole pasted number replaces whatever was already typed.
+    field.addEventListener("paste", function (event) {
+      var text = event.clipboardData.getData("text");
+      if (text.replace(/\D/g, "").length < 10) return;  // let "input" handle it
+      event.preventDefault();
+      field.value = tenDigits(text);
+    });
+    // Typing, keyboard suggestions and autofill.
+    field.addEventListener("input", function () {
+      var cleaned = tenDigits(field.value);
+      if (cleaned !== field.value) field.value = cleaned;
+    });
+  })();
+</script>
