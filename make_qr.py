@@ -17,7 +17,8 @@ OUTPUT_DIR = PROJECT_DIR / "output_qr"
 
 def cafe_slug_type(value: str) -> str:
     """Accept only the slugs main.py serves, so we never print a dead QR code."""
-    if value in ("docs", "redoc") or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", value):
+    reserved = ("docs", "redoc", "review", "dashboard", "api")  # used by the app
+    if value in reserved or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", value):
         raise argparse.ArgumentTypeError(
             "use lowercase letters, numbers and single hyphens, e.g. brew-house"
         )

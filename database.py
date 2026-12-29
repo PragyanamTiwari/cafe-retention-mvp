@@ -7,6 +7,7 @@ the server runs.
 
 import calendar
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -18,6 +19,9 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).with_name(".env"))
 
 IST = ZoneInfo("Asia/Kolkata")
+
+# Ratings at or above this are "positive". A cafe can change it to 3.
+DEFAULT_MIN_GOOGLE_STARS = 4
 
 # Set DB_PATH to store the database elsewhere, e.g. on a Render persistent disk:
 # /var/data/cafe_retention.db. A relative path starts from this folder, so the
@@ -85,6 +89,52 @@ def init_db():
                 kind        TEXT NOT NULL,      -- birthday, winback or holiday
                 mode        TEXT NOT NULL,      -- mocked or sent
                 sent_at     TEXT NOT NULL
+            )
+            """
+        )
+        # Phase 2 tables. IF NOT EXISTS adds them to an existing database
+        # without touching what is already there.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cafe_settings (
+                cafe_slug        TEXT PRIMARY KEY,
+                google_review_url TEXT,
+                min_google_stars INTEGER DEFAULT 4,
+                updated_at       TEXT
+            )
+            """
+        )
+        # One row per bill: the token is the customer's one-time review link.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_tokens (
+                token         TEXT PRIMARY KEY,
+                cafe_slug     TEXT NOT NULL,
+                customer_name TEXT,
+                phone         TEXT NOT NULL,       -- 91XXXXXXXXXX
+                bill_id       TEXT,
+                used          INTEGER NOT NULL DEFAULT 0,
+                created_at    TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reviews (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                cafe_slug     TEXT NOT NULL,
+                token         TEXT NOT NULL UNIQUE,
+                customer_name TEXT,
+                phone         TEXT NOT NULL,
+                bill_id       TEXT,
+                rating        INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+                review_text   TEXT NOT NULL,
+                status        TEXT NOT NULL DEFAULT 'open'
+                              CHECK (status IN ('open', 'resolved')),
+                created_at    TEXT NOT NULL,
+                -- Fixed when the review is saved, so changing the star setting
+                -- later can't hide a complaint that still needs a reply.
+                is_negative   INTEGER NOT NULL
             )
             """
         )
@@ -219,3 +269,130 @@ def log_reminder(customer_id, kind, mode):
             "INSERT INTO reminder_log (customer_id, kind, mode, sent_at) VALUES (?, ?, ?, ?)",
             (customer_id, kind, mode, _now()),
         )
+
+
+# ---------- Reviews (Phase 2) ----------
+
+def get_cafe_settings(cafe_slug):
+    """The cafe's review settings, or the defaults if none are saved."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT google_review_url, min_google_stars FROM cafe_settings WHERE cafe_slug = ?",
+            (cafe_slug,),
+        ).fetchone()
+    if row is None:
+        return {"google_review_url": None, "min_google_stars": DEFAULT_MIN_GOOGLE_STARS}
+    return dict(row)
+
+
+def save_cafe_settings(cafe_slug, google_review_url, min_google_stars):
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO cafe_settings (cafe_slug, google_review_url, min_google_stars, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (cafe_slug) DO UPDATE SET
+                google_review_url = excluded.google_review_url,
+                min_google_stars  = excluded.min_google_stars,
+                updated_at        = excluded.updated_at
+            """,
+            (cafe_slug, google_review_url or None, min_google_stars, _now()),
+        )
+
+
+def create_review_token(cafe_slug, phone, customer_name=None, bill_id=None):
+    """Make a one-time review link for a bill and return its token.
+
+    A bill means the customer visited, so an existing customer's last_visit is
+    updated. If no name is given, the one on the customer's record is used.
+    """
+    token = secrets.token_urlsafe(16)
+    now = _now()
+    with get_connection() as conn:
+        customer = conn.execute(
+            "SELECT id, name FROM customers WHERE cafe_slug = ? AND whatsapp_number = ?",
+            (cafe_slug, phone),
+        ).fetchone()
+        if customer:
+            conn.execute("UPDATE customers SET last_visit = ? WHERE id = ?", (now, customer["id"]))
+            customer_name = customer_name or customer["name"]
+        conn.execute(
+            """
+            INSERT INTO review_tokens (token, cafe_slug, customer_name, phone, bill_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (token, cafe_slug, customer_name or None, phone, bill_id or None, now),
+        )
+    return token
+
+
+def get_review_token(token):
+    """The token's row, or None if there is no such token."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM review_tokens WHERE token = ?", (token,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_review(token, rating, review_text, is_negative):
+    """Use up the token and save the review. False if the token can't be used.
+
+    Both steps are one transaction, and only an unused token can be claimed, so
+    a double tap or two open tabs still save a single review.
+    """
+    with get_connection() as conn:
+        claimed = conn.execute(
+            "UPDATE review_tokens SET used = 1 WHERE token = ? AND used = 0", (token,)
+        )
+        if claimed.rowcount != 1:
+            return False
+        conn.execute(
+            """
+            INSERT INTO reviews (cafe_slug, token, customer_name, phone, bill_id,
+                                 rating, review_text, created_at, is_negative)
+            SELECT cafe_slug, token, customer_name, phone, bill_id, ?, ?, ?, ?
+            FROM review_tokens WHERE token = ?
+            """,
+            (rating, review_text, _now(), int(is_negative), token),
+        )
+    return True
+
+
+def get_reviews(cafe_slug, view="all"):
+    """One cafe's reviews, newest first.
+
+    view: "negative" (still open), "positive" or "all".
+    """
+    conditions = {
+        "negative": " AND is_negative = 1 AND status = 'open'",
+        "positive": " AND is_negative = 0",
+        "all": "",
+    }
+    query = "SELECT * FROM reviews WHERE cafe_slug = ?" + conditions[view] + " ORDER BY id DESC"
+    with get_connection() as conn:
+        return [dict(row) for row in conn.execute(query, (cafe_slug,))]
+
+
+def get_review_stats(cafe_slug):
+    """The numbers for the dashboard's summary cards."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*)                                       AS total,
+                   AVG(rating)                                    AS average,
+                   COALESCE(SUM(is_negative = 0), 0)              AS positive,
+                   COALESCE(SUM(is_negative = 1 AND status = 'open'), 0) AS attention
+            FROM reviews WHERE cafe_slug = ?
+            """,
+            (cafe_slug,),
+        ).fetchone()
+    return dict(row)
+
+
+def set_review_status(cafe_slug, review_id, status):
+    """Mark a review open or resolved. False if this cafe has no such review."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE reviews SET status = ? WHERE id = ? AND cafe_slug = ?",
+            (status, review_id, cafe_slug),
+        )
+    return cursor.rowcount == 1

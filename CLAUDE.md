@@ -19,8 +19,8 @@ pip install -r requirements.txt
 ```
 
 ## Scope Rules
-- Phase 1 ONLY.
-- Do NOT add Google Reviews, NFC cards, billing, or user authentication.
+- Phase 1, plus Phase 2: bill-linked reviews (`/review/{token}`) and the owner dashboard (protected by `ADMIN_API_KEY`).
+- Do NOT add NFC cards, billing, or user accounts.
 - The app serves multiple cafes, so keep each cafe's data separate.
 
 ## Code Style

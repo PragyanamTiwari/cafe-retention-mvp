@@ -1,10 +1,13 @@
-"""FastAPI app: cafe signup page, registration, CSV import and daily reminders.
+"""FastAPI app: signup, CSV import, daily reminders, bill-linked reviews and
+the cafe owner dashboard.
 
 Run with:  uvicorn main:app --reload
 Then open: http://127.0.0.1:8000/demo-cafe
 """
 
 import csv
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -13,15 +16,29 @@ import threading
 import time
 import unicodedata
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from database import add_or_update_customer, init_db, set_opted_in, today_ist
+from database import (
+    add_or_update_customer,
+    create_review_token,
+    get_cafe_settings,
+    get_review_stats,
+    get_review_token,
+    get_reviews,
+    init_db,
+    save_cafe_settings,
+    save_review,
+    set_opted_in,
+    set_review_status,
+    today_ist,
+)
 from reminders import format_cafe_name, run_reminders
 from whatsapp import normalize_phone_number, send_whatsapp_message
 
@@ -32,7 +49,13 @@ TEMPLATE_NAME = "welcome_coupon"
 MIN_AGE, MAX_AGE = 13, 100
 GENDERS = ("Male", "Female", "Other")
 NO_GENDER = "Prefer not to say"  # stored as empty
-RESERVED_SLUGS = {"docs", "redoc"}
+RESERVED_SLUGS = {"docs", "redoc", "review", "dashboard", "api"}
+MAX_REVIEW_LENGTH = 1000
+REVIEW_LIMIT = 20  # review submissions per IP address in the same window as signups
+LOGIN_LIMIT = 10   # dashboard logins, to slow down guessing the key
+SESSION_SECONDS = 12 * 60 * 60  # how long a dashboard login lasts
+SESSION_COOKIE = "dashboard_session"
+REVIEW_VIEWS = ("negative", "positive", "all")
 
 # Signup limit per IP address. Generous, because customers on one cafe Wi-Fi or
 # mobile network can share an address. Kept in memory: resets on restart.
@@ -78,14 +101,16 @@ def check_slug(cafe_slug: str) -> None:
         raise HTTPException(status_code=404, detail="Cafe not found")
 
 
-def require_admin_key(x_admin_key: str = Header("")) -> None:
-    """Require the X-Admin-Key header to match ADMIN_API_KEY from .env.
-
-    If ADMIN_API_KEY is not set, every request is rejected.
-    """
+def is_admin_key(key: str) -> bool:
+    """True if `key` is ADMIN_API_KEY. Always False when no key is configured."""
     expected = os.getenv("ADMIN_API_KEY", "")
     # compare_digest takes the same time however much of the key is right.
-    if not expected or not secrets.compare_digest(x_admin_key.encode(), expected.encode()):
+    return bool(expected) and secrets.compare_digest(key.encode(), expected.encode())
+
+
+def require_admin_key(x_admin_key: str = Header("")) -> None:
+    """Require the X-Admin-Key header to match ADMIN_API_KEY from .env."""
+    if not is_admin_key(x_admin_key):
         raise HTTPException(status_code=401, detail="Missing or wrong admin key")
 
 
@@ -102,8 +127,11 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def too_many_signups(ip: str) -> bool:
-    """Count this attempt and say whether the address is over the limit."""
+def too_many_attempts(ip: str, limit: int = SIGNUP_LIMIT) -> bool:
+    """Count this attempt and say whether the address is over the limit.
+
+    Signups use the bare address; other forms add a prefix to count separately.
+    """
     now = time.monotonic()
     oldest = now - SIGNUP_WINDOW_SECONDS
     with signup_lock:
@@ -113,7 +141,7 @@ def too_many_signups(ip: str) -> bool:
                 del signup_attempts[key]
 
         recent = [t for t in signup_attempts.get(ip, []) if t >= oldest]
-        limited = len(recent) >= SIGNUP_LIMIT
+        limited = len(recent) >= limit
         if not limited:
             recent.append(now)
         signup_attempts[ip] = recent
@@ -127,12 +155,53 @@ def clean_name(name: str) -> str:
     if not name or len(name) > 80:
         raise ValueError("Please enter your name (up to 80 characters).")
 
-    # Check a plain copy, so look-alike dots and invisible characters don't slip by.
-    plain = unicodedata.normalize("NFKC", name).replace("\u3002", ".")
-    plain = "".join(ch for ch in plain if unicodedata.category(ch) != "Cf")
-    if LINK_PATTERN.search(plain):
+    if contains_link(name):
         raise ValueError("Please enter just your name, without web addresses.")
     return name
+
+
+def contains_link(text: str) -> bool:
+    """True if the text holds something that looks like a web address."""
+    # Check a plain copy, so look-alike dots and invisible characters don't slip by.
+    plain = unicodedata.normalize("NFKC", text).replace("\u3002", ".")
+    plain = "".join(ch for ch in plain if unicodedata.category(ch) != "Cf")
+    return bool(LINK_PATTERN.search(plain))
+
+
+def clean_review_text(text) -> str:
+    """Return the review ready to save, or raise ValueError."""
+    if not isinstance(text, str):
+        text = ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Drop control characters (keeping line breaks) and broken emoji halves.
+    text = "".join(ch for ch in text if ch == "\n" or unicodedata.category(ch) not in ("Cc", "Cs"))
+    text = text.strip()
+    if not text:
+        raise ValueError("Please write a few words about your visit.")
+    if len(text) > MAX_REVIEW_LENGTH:
+        raise ValueError(f"Please keep your review under {MAX_REVIEW_LENGTH} characters.")
+    if contains_link(text):
+        raise ValueError(
+            "Please remove web links. (Tip: put a space after each full stop.)"
+        )
+    return text
+
+
+def clean_google_url(url: str):
+    """Return an https:// address, None if blank, or raise ValueError."""
+    url = url.strip()
+    if not url:
+        return None
+    error = "The Google review link must be a full https:// address."
+    if len(url) > 500 or not url.startswith("https://") or any(ch.isspace() for ch in url):
+        raise ValueError(error)
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        raise ValueError(error) from None
+    if not host or "." not in host:
+        raise ValueError(error)
+    return url
 
 
 def clean_number(whatsapp_number: str) -> str:
@@ -239,6 +308,249 @@ def run_daily_reminders():
     return run_reminders()
 
 
+# ---------- Bill-linked reviews ----------
+# The /review and /dashboard routes come before the /{cafe_slug} ones.
+
+@app.post("/api/{cafe_slug}/review-link", dependencies=[Depends(require_admin_key)])
+def create_review_link(cafe_slug: str, payload: dict = Body(...)):
+    """Called by the cafe's billing system; the URL goes in the WhatsApp bill."""
+    check_slug(cafe_slug)
+    phone = payload.get("phone")
+    name = payload.get("customer_name")
+    bill_id = payload.get("bill_id")
+    try:
+        number = clean_number(phone if isinstance(phone, str) else "")
+        if name is not None and not isinstance(name, str):
+            raise ValueError("customer_name must be text.")
+        name = clean_name(name) if name and name.strip() else None
+        if bill_id is not None and type(bill_id) not in (str, int):
+            raise ValueError("bill_id must be text or a number.")
+        bill_id = " ".join(str(bill_id).split()) if bill_id is not None else ""
+        if len(bill_id) > 64 or not bill_id.isprintable():
+            raise ValueError("bill_id must be up to 64 printable characters.")
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+
+    token = create_review_token(cafe_slug, number, name, bill_id or None)
+    base_url = (os.getenv("BASE_URL") or "http://127.0.0.1:8000").rstrip("/")
+    return {"token": token, "review_url": f"{base_url}/review/{token}"}
+
+
+def render_review(request: Request, state: str, status_code: int = 200, **extra):
+    """state: "form", "used" or "invalid"."""
+    return templates.TemplateResponse(
+        request,
+        "review.html",
+        {"state": state, "max_length": MAX_REVIEW_LENGTH, **extra},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/review/{token}", response_class=HTMLResponse)
+def review_page(request: Request, token: str):
+    bill = get_review_token(token)
+    if bill is None:
+        return render_review(request, "invalid", status_code=404)
+    cafe_name = format_cafe_name(bill["cafe_slug"])
+    if bill["used"]:
+        return render_review(request, "used", status_code=410, cafe_name=cafe_name)
+    settings = get_cafe_settings(bill["cafe_slug"])
+    return render_review(
+        request, "form", cafe_name=cafe_name, token=token, min_stars=settings["min_google_stars"]
+    )
+
+
+@app.post("/review/{token}")
+def submit_review(request: Request, token: str, payload: dict = Body(...)):
+    if too_many_attempts(f"review:{client_ip(request)}", REVIEW_LIMIT):
+        raise HTTPException(429, "Too many attempts. Please try again in a few minutes.")
+
+    already_used = HTTPException(409, "Feedback for this visit has already been submitted.")
+    bill = get_review_token(token)
+    if bill is None:
+        raise HTTPException(404, "This review link is invalid.")
+    if bill["used"]:
+        raise already_used
+
+    rating = payload.get("rating")
+    if type(rating) is not int or not 1 <= rating <= 5:
+        raise HTTPException(400, "Please choose from 1 to 5 stars.")
+    try:
+        text = clean_review_text(payload.get("review_text"))
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+
+    settings = get_cafe_settings(bill["cafe_slug"])
+    positive = rating >= settings["min_google_stars"]
+    if not save_review(token, rating, text, is_negative=not positive):
+        raise already_used  # another tab got there first
+
+    google_url = settings["google_review_url"]
+    show_popup = positive and bool(google_url)
+    return {
+        "status": "saved",
+        "show_google_popup": show_popup,
+        "google_review_url": google_url if show_popup else None,
+    }
+
+
+# ---------- Owner dashboard ----------
+
+def sign_session(expires: int) -> str:
+    """The login cookie: an expiry time signed with the admin key.
+
+    The key itself is never stored in the browser, and changing it logs
+    everyone out.
+    """
+    key = os.getenv("ADMIN_API_KEY", "").encode()
+    signature = hmac.new(key, f"dashboard:{expires}".encode(), hashlib.sha256).hexdigest()
+    return f"{expires}.{signature}"
+
+
+def has_dashboard_access(request: Request) -> bool:
+    """Allow the X-Admin-Key header (API use) or a valid login cookie (browser)."""
+    if is_admin_key(request.headers.get("x-admin-key", "")):
+        return True
+    if not os.getenv("ADMIN_API_KEY"):
+        return False
+    cookie = request.cookies.get(SESSION_COOKIE, "")
+    expires = cookie.partition(".")[0]
+    if not re.fullmatch(r"[0-9]{1,12}", expires) or int(expires) < time.time():
+        return False
+    return secrets.compare_digest(cookie.encode(), sign_session(int(expires)).encode())
+
+
+def render_dashboard(request: Request, cafe_slug: str, status_code: int = 200, **extra):
+    """The dashboard, or (with login=True) its login form."""
+    context = {"cafe_slug": cafe_slug, "cafe_name": format_cafe_name(cafe_slug), **extra}
+    return templates.TemplateResponse(
+        request,
+        "dashboard.html",
+        context,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},  # keep phone numbers out of caches
+    )
+
+
+def login_required(request: Request, cafe_slug: str):
+    return render_dashboard(request, cafe_slug, status_code=401, login=True)
+
+
+def dashboard_data(cafe_slug: str, view: str) -> dict:
+    """Everything the dashboard shows for one cafe."""
+    cafe_name = format_cafe_name(cafe_slug)
+    reviews = get_reviews(cafe_slug, view)
+    for review in reviews:
+        created = datetime.fromisoformat(review["created_at"])
+        review["date"] = created.strftime("%d %b %Y, %I:%M %p")
+        greeting = f"Hi {review['customer_name'] or 'there'}, this is {cafe_name}. "
+        apology = "We're really sorry your recent visit wasn't up to the mark. "
+        review["offers"] = [
+            (label, f"https://wa.me/{review['phone']}?text={quote(greeting + apology + offer)}")
+            for label, offer in (
+                ("Free Coffee", "Please enjoy a Free Coffee on us - just show this message."),
+                ("50% Off", "Please enjoy 50% Off Next Visit - just show this message."),
+            )
+        ]
+    return {
+        "view": view,
+        "reviews": reviews,
+        "stats": get_review_stats(cafe_slug),
+        "settings": get_cafe_settings(cafe_slug),
+    }
+
+
+def back_to_dashboard(cafe_slug: str, query: str):
+    # 303 makes the browser follow with a GET, so refreshing won't resubmit.
+    return RedirectResponse(f"/dashboard/{cafe_slug}?{query}", status_code=303)
+
+
+@app.get("/dashboard/{cafe_slug}", response_class=HTMLResponse)
+def dashboard(request: Request, cafe_slug: str, view: str = "negative", saved: str = ""):
+    check_slug(cafe_slug)
+    if not has_dashboard_access(request):
+        return login_required(request, cafe_slug)
+    if view not in REVIEW_VIEWS:
+        view = "negative"
+    return render_dashboard(
+        request, cafe_slug, saved=bool(saved), **dashboard_data(cafe_slug, view)
+    )
+
+
+@app.post("/dashboard/{cafe_slug}/login", response_class=HTMLResponse)
+def dashboard_login(request: Request, cafe_slug: str, key: str = Form("")):
+    check_slug(cafe_slug)
+    if too_many_attempts(f"login:{client_ip(request)}", LOGIN_LIMIT):
+        error = "Too many attempts. Please try again in a few minutes."
+        return render_dashboard(request, cafe_slug, status_code=429, login=True, error=error)
+    if not is_admin_key(key):
+        return render_dashboard(
+            request, cafe_slug, status_code=401, login=True, error="Wrong access key."
+        )
+    response = back_to_dashboard(cafe_slug, "view=negative")
+    response.set_cookie(
+        SESSION_COOKIE,
+        sign_session(int(time.time()) + SESSION_SECONDS),
+        max_age=SESSION_SECONDS,
+        path="/dashboard",
+        httponly=True,  # page scripts can't read it
+        samesite="lax",  # other websites can't submit the dashboard forms with it
+        secure=bool(os.getenv("RENDER")) or request.url.scheme == "https",
+    )
+    return response
+
+
+@app.post("/dashboard/{cafe_slug}/logout")
+def dashboard_logout(cafe_slug: str):
+    check_slug(cafe_slug)
+    response = back_to_dashboard(cafe_slug, "view=negative")
+    response.delete_cookie(SESSION_COOKIE, path="/dashboard")
+    return response
+
+
+@app.post("/dashboard/{cafe_slug}/reviews/{review_id}/status")
+def change_review_status(
+    request: Request,
+    cafe_slug: str,
+    review_id: int,
+    status: str = Form(""),
+    view: str = Form("negative"),
+):
+    check_slug(cafe_slug)
+    if not has_dashboard_access(request):
+        return login_required(request, cafe_slug)
+    if status not in ("open", "resolved"):
+        raise HTTPException(400, "status must be open or resolved")
+    # IDs above SQLite's limit would crash the query, so treat them as unknown.
+    if not 0 < review_id < 2**63 or not set_review_status(cafe_slug, review_id, status):
+        raise HTTPException(404, "Review not found")
+    return back_to_dashboard(cafe_slug, f"view={view if view in REVIEW_VIEWS else 'negative'}")
+
+
+@app.post("/dashboard/{cafe_slug}/settings", response_class=HTMLResponse)
+def change_settings(
+    request: Request,
+    cafe_slug: str,
+    google_review_url: str = Form(""),
+    min_google_stars: str = Form(""),
+):
+    check_slug(cafe_slug)
+    if not has_dashboard_access(request):
+        return login_required(request, cafe_slug)
+    try:
+        url = clean_google_url(google_review_url)
+        if min_google_stars not in ("3", "4"):
+            raise ValueError("Minimum stars must be 3 or 4.")
+    except ValueError as error:
+        data = dashboard_data(cafe_slug, "negative")
+        return render_dashboard(request, cafe_slug, status_code=400, error=str(error), **data)
+    save_cafe_settings(cafe_slug, url, int(min_google_stars))
+    return back_to_dashboard(cafe_slug, "saved=1")
+
+
+# ---------- Signup ----------
+
 @app.get("/{cafe_slug}", response_class=HTMLResponse)
 def signup_page(request: Request, cafe_slug: str):
     check_slug(cafe_slug)
@@ -267,7 +579,7 @@ def register(
         "gender": gender,
     }
 
-    if too_many_signups(client_ip(request)):
+    if too_many_attempts(client_ip(request)):
         error = "Too many signups from this connection. Please try again in a few minutes."
         return render_signup(request, cafe_slug, status_code=429, error=error, form=form)
 
