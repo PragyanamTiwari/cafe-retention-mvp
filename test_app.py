@@ -8,6 +8,7 @@ mode, and httpx.post is blocked so nothing can reach Meta.
 A failing test describes behaviour the app SHOULD have but does not yet.
 """
 
+import io
 import json
 import os
 import subprocess
@@ -808,10 +809,10 @@ def test_review_page_shows_only_rating_and_text(client):
     assert PHONE not in html and "Ravi" not in html and "<input" not in html
 
 
-def test_there_is_no_public_cafe_review_route(client):
-    assert client.get("/demo-cafe/review").status_code == 404
+def test_route_names_cannot_be_used_as_cafe_names(client):
     for slug in ("review", "dashboard", "api"):
         assert client.get(f"/{slug}").status_code == 404
+        assert client.get(f"/{slug}/review").status_code == 404
         with pytest.raises(make_qr.argparse.ArgumentTypeError):
             make_qr.cafe_slug_type(slug)
 
@@ -1059,3 +1060,177 @@ def test_phase_1_database_gains_the_new_tables(tmp_path, monkeypatch):
     database.init_db()
     assert rows()[0]["name"] == "Asha"
     assert table("cafe_settings") == table("review_tokens") == table("reviews") == []
+
+
+# ---------- Permanent QR review page ----------
+
+def qr_review(client, rating=5, text="Lovely coffee", slug="demo-cafe", **extra):
+    return client.post(f"/{slug}/review", json={"rating": rating, "review_text": text, **extra})
+
+
+def test_qr_review_page_has_an_optional_phone_field(client):
+    html = client.get("/demo-cafe/review").text
+    for expected in ("Demo Cafe", 'data-star="5"', 'id="review-text"', "Copy &amp; Post on Google",
+                     "Phone number (optional", 'name="whatsapp_number"', 'fetch("/demo-cafe/review"',
+                     'addEventListener("paste"'):
+        assert expected in html, expected
+    field = html[html.index('name="whatsapp_number"'):]
+    assert " required" not in field[:field.index(">")]
+
+
+def test_bill_review_page_has_no_phone_field(client):
+    token = new_token(client)
+    html = client.get(f"/review/{token}").text
+    assert f'fetch("/review/{token}"' in html
+    assert "Phone number (optional" not in html and "<input" not in html
+
+
+def test_qr_positive_review_offers_google_and_can_repeat(client):
+    settings(client)
+    for _ in range(2):  # the page is reusable
+        response = qr_review(client, rating=4)
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": "saved", "show_google_popup": True, "google_review_url": GOOGLE}
+    assert [(r["token"], r["phone"], r["bill_id"]) for r in table("reviews")] == [
+        (None, None, None)] * 2
+
+
+def test_qr_negative_review_has_no_popup_and_needs_attention(client):
+    settings(client)
+    assert qr_review(client, rating=2, text="Cold food").json() == {
+        "status": "saved", "show_google_popup": False, "google_review_url": None}
+    assert database.get_review_stats("demo-cafe")["attention"] == 1
+    page = view(client, tab="negative")
+    assert "Cold food" in page and "No phone given" in page and "Mark Resolved" in page
+    assert "tel:" not in page and "wa.me" not in page and "+None" not in page
+
+
+def test_qr_review_uses_the_three_star_setting(client):
+    settings(client, stars="3")
+    assert qr_review(client, rating=3).json()["show_google_popup"] is True
+
+
+@pytest.mark.parametrize("phone", [None, "", "   "])
+def test_qr_review_phone_may_be_blank(client, phone):
+    assert qr_review(client, phone=phone).status_code == 200
+    assert table("reviews")[0]["phone"] is None
+
+
+@pytest.mark.parametrize("phone", [PHONE, "+91 98765-43210", "09876543210"])
+def test_qr_review_saves_a_valid_phone(client, phone):
+    add(days_ago=30)
+    before = rows()
+    assert qr_review(client, rating=1, phone=phone).status_code == 200
+    assert table("reviews")[0]["phone"] == STORED
+    assert f"https://wa.me/{STORED}" in view(client)
+    assert rows() == before  # an unverified number never changes a customer record
+
+
+@pytest.mark.parametrize("phone", ["12345", "1234567890", "abcdefghij", 9876543210, ["x"]])
+def test_qr_review_rejects_an_invalid_phone(client, phone):
+    assert qr_review(client, phone=phone).status_code == 400
+    assert table("reviews") == []
+
+
+@pytest.mark.parametrize("rating,text", [
+    (0, "ok"), (6, "ok"), ("5", "ok"), (5, ""), (5, "x" * 1001), (5, "see http://evil.example"),
+])
+def test_qr_review_is_validated_like_a_bill_review(client, rating, text):
+    assert qr_review(client, rating=rating, text=text).status_code == 400
+    assert table("reviews") == []
+
+
+def test_qr_reviews_share_the_rate_limit(client):
+    codes = [qr_review(client).status_code for _ in range(main.REVIEW_LIMIT + 1)]
+    assert codes[-1] == 429 and set(codes[:-1]) == {200}
+    assert submit(client, "nope").status_code == 429
+
+
+def test_qr_reviews_stay_with_their_cafe(client):
+    qr_review(client, slug="cafe-a", rating=1, text="Only for A")
+    assert "Only for A" not in view(client, "cafe-b")
+
+
+def test_review_link_also_returns_the_permanent_link(client):
+    data = review_link(client).json()
+    assert data["default_review_url"] == "https://example.test/demo-cafe/review"
+    assert data["review_url"] == f"https://example.test/review/{data['token']}"
+
+
+# ---------- QR code on the dashboard ----------
+
+def test_review_qr_needs_auth(client):
+    for headers in ({}, {"X-Admin-Key": "wrong"}):
+        response = client.get("/dashboard/demo-cafe/review-qr.png", headers=headers)
+        assert response.status_code == 401
+        assert response.headers["content-type"] != "image/png"
+
+
+def test_review_qr_encodes_the_permanent_link(client):
+    login(client)  # a browser loads the picture with its cookie
+    response = client.get("/dashboard/demo-cafe/review-qr.png")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    expected = io.BytesIO()
+    make_qr.qr_image("https://example.test/demo-cafe/review").save(expected)
+    assert response.content == expected.getvalue()
+
+
+def test_saving_settings_shows_the_qr_and_link(client):
+    shown = ("Cafe Review QR Code", 'src="/dashboard/demo-cafe/review-qr.png"',
+             'download="demo-cafe_review_qr.png"', "Download Review QR (PNG)",
+             'value="https://example.test/demo-cafe/review"', "Copy Link")
+    assert not any(part in view(client) for part in shown)
+
+    response = settings(client)
+    page = client.get(response.headers["location"], headers=AUTH).text
+    for part in ("Settings saved.", *shown):
+        assert part in page, part
+
+    settings(client, url="")
+    assert "Cafe Review QR Code" not in view(client)
+
+
+# ---------- Upgrading the reviews table ----------
+
+def make_old_reviews_table():
+    """The Phase 2 table, where every review had to have a token and a phone."""
+    old = database.REVIEWS_TABLE.format(name="reviews")
+    old = old.replace("token         TEXT UNIQUE", "token         TEXT NOT NULL UNIQUE")
+    old = old.replace("phone         TEXT,", "phone         TEXT NOT NULL,")
+    with database.get_connection() as conn:
+        conn.execute("DROP TABLE reviews")
+        conn.execute(old)
+
+
+def test_old_reviews_table_is_upgraded_without_losing_rows(client):
+    make_old_reviews_table()
+    leave_review(client, rating=1, text="Old complaint", bill_id="B-1")
+    set_status(client, 1)
+    before = table("reviews")
+
+    database.init_db()
+    database.init_db()
+
+    assert table("reviews") == before
+    with database.get_connection() as conn:
+        not_null = {c["name"] for c in conn.execute("PRAGMA table_info(reviews)") if c["notnull"]}
+        names = [r["name"] for r in conn.execute("SELECT name FROM sqlite_master")]
+    assert not {"token", "phone"} & not_null
+    assert "reviews_new" not in names
+    assert qr_review(client).status_code == 200
+    assert [r["id"] for r in table("reviews")] == [1, 2]
+
+
+def test_failed_upgrade_changes_nothing(client, monkeypatch):
+    make_old_reviews_table()
+    leave_review(client, text="Keep me")
+    broken = database.REVIEWS_TABLE.replace("review_text   TEXT NOT NULL", "other TEXT")
+    monkeypatch.setattr(database, "REVIEWS_TABLE", broken)
+    with pytest.raises(database.sqlite3.OperationalError):
+        database.init_db()
+    assert [r["review_text"] for r in table("reviews")] == ["Keep me"]
+    with database.get_connection() as conn:
+        names = [r["name"] for r in conn.execute("SELECT name FROM sqlite_master")]
+    assert "reviews_new" not in names

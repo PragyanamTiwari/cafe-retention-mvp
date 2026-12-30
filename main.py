@@ -8,6 +8,7 @@ Then open: http://127.0.0.1:8000/demo-cafe
 import csv
 import hashlib
 import hmac
+import io
 import logging
 import os
 import re
@@ -22,11 +23,12 @@ from urllib.parse import quote, urlsplit
 
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from database import (
     add_or_update_customer,
+    add_qr_review,
     create_review_token,
     get_cafe_settings,
     get_review_stats,
@@ -39,6 +41,7 @@ from database import (
     set_review_status,
     today_ist,
 )
+from make_qr import qr_image
 from reminders import format_cafe_name, run_reminders
 from whatsapp import normalize_phone_number, send_whatsapp_message
 
@@ -332,12 +335,24 @@ def create_review_link(cafe_slug: str, payload: dict = Body(...)):
         raise HTTPException(400, str(error)) from None
 
     token = create_review_token(cafe_slug, number, name, bill_id or None)
-    base_url = (os.getenv("BASE_URL") or "http://127.0.0.1:8000").rstrip("/")
-    return {"token": token, "review_url": f"{base_url}/review/{token}"}
+    return {
+        "token": token,
+        "review_url": f"{public_base_url()}/review/{token}",
+        "default_review_url": default_review_url(cafe_slug),
+    }
+
+
+def public_base_url() -> str:
+    return (os.getenv("BASE_URL") or "http://127.0.0.1:8000").rstrip("/")
+
+
+def default_review_url(cafe_slug: str) -> str:
+    """The cafe's permanent review page, the one its QR code opens."""
+    return f"{public_base_url()}/{cafe_slug}/review"
 
 
 def render_review(request: Request, state: str, status_code: int = 200, **extra):
-    """state: "form", "used" or "invalid"."""
+    """state: "form", "used" or "invalid". ask_phone shows the optional phone box."""
     return templates.TemplateResponse(
         request,
         "review.html",
@@ -357,35 +372,32 @@ def review_page(request: Request, token: str):
         return render_review(request, "used", status_code=410, cafe_name=cafe_name)
     settings = get_cafe_settings(bill["cafe_slug"])
     return render_review(
-        request, "form", cafe_name=cafe_name, token=token, min_stars=settings["min_google_stars"]
+        request,
+        "form",
+        cafe_name=cafe_name,
+        submit_url=f"/review/{token}",
+        min_stars=settings["min_google_stars"],
     )
 
 
-@app.post("/review/{token}")
-def submit_review(request: Request, token: str, payload: dict = Body(...)):
+def check_review_limit(request: Request) -> None:
     if too_many_attempts(f"review:{client_ip(request)}", REVIEW_LIMIT):
         raise HTTPException(429, "Too many attempts. Please try again in a few minutes.")
 
-    already_used = HTTPException(409, "Feedback for this visit has already been submitted.")
-    bill = get_review_token(token)
-    if bill is None:
-        raise HTTPException(404, "This review link is invalid.")
-    if bill["used"]:
-        raise already_used
 
+def read_review(payload: dict):
+    """(rating, text) from a submitted review, or a 400 error."""
     rating = payload.get("rating")
     if type(rating) is not int or not 1 <= rating <= 5:
         raise HTTPException(400, "Please choose from 1 to 5 stars.")
     try:
-        text = clean_review_text(payload.get("review_text"))
+        return rating, clean_review_text(payload.get("review_text"))
     except ValueError as error:
         raise HTTPException(400, str(error)) from None
 
-    settings = get_cafe_settings(bill["cafe_slug"])
-    positive = rating >= settings["min_google_stars"]
-    if not save_review(token, rating, text, is_negative=not positive):
-        raise already_used  # another tab got there first
 
+def review_saved(settings: dict, positive: bool) -> dict:
+    """The answer to a submitted review: whether to offer Google."""
     google_url = settings["google_review_url"]
     show_popup = positive and bool(google_url)
     return {
@@ -393,6 +405,61 @@ def submit_review(request: Request, token: str, payload: dict = Body(...)):
         "show_google_popup": show_popup,
         "google_review_url": google_url if show_popup else None,
     }
+
+
+@app.post("/review/{token}")
+def submit_review(request: Request, token: str, payload: dict = Body(...)):
+    check_review_limit(request)
+    already_used = HTTPException(409, "Feedback for this visit has already been submitted.")
+    bill = get_review_token(token)
+    if bill is None:
+        raise HTTPException(404, "This review link is invalid.")
+    if bill["used"]:
+        raise already_used
+
+    rating, text = read_review(payload)
+    settings = get_cafe_settings(bill["cafe_slug"])
+    positive = rating >= settings["min_google_stars"]
+    if not save_review(token, rating, text, is_negative=not positive):
+        raise already_used  # another tab got there first
+    return review_saved(settings, positive)
+
+
+# The permanent review page behind the cafe's QR code. It can be used any number
+# of times, and anyone can open it, so the phone number is not verified.
+
+@app.get("/{cafe_slug}/review", response_class=HTMLResponse)
+def cafe_review_page(request: Request, cafe_slug: str):
+    check_slug(cafe_slug)
+    return render_review(
+        request,
+        "form",
+        cafe_name=format_cafe_name(cafe_slug),
+        submit_url=f"/{cafe_slug}/review",
+        min_stars=get_cafe_settings(cafe_slug)["min_google_stars"],
+        ask_phone=True,
+    )
+
+
+@app.post("/{cafe_slug}/review")
+def submit_cafe_review(request: Request, cafe_slug: str, payload: dict = Body(...)):
+    check_slug(cafe_slug)
+    check_review_limit(request)
+    rating, text = read_review(payload)
+
+    phone = payload.get("phone")
+    if phone is None or (isinstance(phone, str) and not phone.strip()):
+        number = None
+    else:
+        try:
+            number = clean_number(phone if isinstance(phone, str) else "")
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    settings = get_cafe_settings(cafe_slug)
+    positive = rating >= settings["min_google_stars"]
+    add_qr_review(cafe_slug, number, rating, text, is_negative=not positive)
+    return review_saved(settings, positive)
 
 
 # ---------- Owner dashboard ----------
@@ -446,7 +513,8 @@ def dashboard_data(cafe_slug: str, view: str) -> dict:
         review["date"] = created.strftime("%d %b %Y, %I:%M %p")
         greeting = f"Hi {review['customer_name'] or 'there'}, this is {cafe_name}. "
         apology = "We're really sorry your recent visit wasn't up to the mark. "
-        review["offers"] = [
+        # No phone (possible for QR reviews) means nobody to send an offer to.
+        review["offers"] = [] if not review["phone"] else [
             (label, f"https://wa.me/{review['phone']}?text={quote(greeting + apology + offer)}")
             for label, offer in (
                 ("Free Coffee", "Please enjoy a Free Coffee on us - just show this message."),
@@ -458,6 +526,7 @@ def dashboard_data(cafe_slug: str, view: str) -> dict:
         "reviews": reviews,
         "stats": get_review_stats(cafe_slug),
         "settings": get_cafe_settings(cafe_slug),
+        "review_url": default_review_url(cafe_slug),
     }
 
 
@@ -475,6 +544,19 @@ def dashboard(request: Request, cafe_slug: str, view: str = "negative", saved: s
         view = "negative"
     return render_dashboard(
         request, cafe_slug, saved=bool(saved), **dashboard_data(cafe_slug, view)
+    )
+
+
+@app.get("/dashboard/{cafe_slug}/review-qr.png")
+def review_qr(request: Request, cafe_slug: str):
+    """The QR code for the counter, drawn fresh so it follows BASE_URL."""
+    check_slug(cafe_slug)
+    if not has_dashboard_access(request):
+        raise HTTPException(401, "Please log in to the dashboard.")
+    picture = io.BytesIO()
+    qr_image(default_review_url(cafe_slug)).save(picture)
+    return Response(
+        picture.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"}
     )
 
 

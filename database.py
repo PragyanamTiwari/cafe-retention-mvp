@@ -55,6 +55,50 @@ def _now():
     return now_ist().isoformat(timespec="seconds")
 
 
+# {name} is filled in below. token and phone are empty for reviews left through
+# the cafe's permanent QR code: there is no bill, and the phone is optional.
+REVIEWS_TABLE = """
+    CREATE TABLE IF NOT EXISTS {name} (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        cafe_slug     TEXT NOT NULL,
+        token         TEXT UNIQUE,
+        customer_name TEXT,
+        phone         TEXT,
+        bill_id       TEXT,
+        rating        INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+        review_text   TEXT NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'open'
+                      CHECK (status IN ('open', 'resolved')),
+        created_at    TEXT NOT NULL,
+        -- Fixed when the review is saved, so changing the star setting
+        -- later can't hide a complaint that still needs a reply.
+        is_negative   INTEGER NOT NULL
+    )
+"""
+
+
+def _allow_reviews_without_token(conn):
+    """Let an older reviews table accept QR reviews (no token, maybe no phone).
+
+    SQLite can't drop NOT NULL from a column, so the table is rebuilt and every
+    row copied across. It is one transaction: it all happens or none of it does.
+    """
+    def is_old():
+        columns = conn.execute("PRAGMA table_info(reviews)").fetchall()
+        return any(c["name"] in ("token", "phone") and c["notnull"] for c in columns)
+
+    if not is_old():
+        return
+    conn.execute("BEGIN IMMEDIATE")  # without this, each step would save on its own
+    if not is_old():  # another server process did it while we waited
+        return
+    conn.execute(REVIEWS_TABLE.format(name="reviews_new"))
+    names = ", ".join(row["name"] for row in conn.execute("PRAGMA table_info(reviews)"))
+    conn.execute(f"INSERT INTO reviews_new ({names}) SELECT {names} FROM reviews")
+    conn.execute("DROP TABLE reviews")
+    conn.execute("ALTER TABLE reviews_new RENAME TO reviews")
+
+
 def init_db():
     """Create the tables, and add any columns an older database is missing."""
     with get_connection() as conn:
@@ -118,26 +162,8 @@ def init_db():
             )
             """
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS reviews (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                cafe_slug     TEXT NOT NULL,
-                token         TEXT NOT NULL UNIQUE,
-                customer_name TEXT,
-                phone         TEXT NOT NULL,
-                bill_id       TEXT,
-                rating        INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
-                review_text   TEXT NOT NULL,
-                status        TEXT NOT NULL DEFAULT 'open'
-                              CHECK (status IN ('open', 'resolved')),
-                created_at    TEXT NOT NULL,
-                -- Fixed when the review is saved, so changing the star setting
-                -- later can't hide a complaint that still needs a reply.
-                is_negative   INTEGER NOT NULL
-            )
-            """
-        )
+        conn.execute(REVIEWS_TABLE.format(name="reviews"))
+        _allow_reviews_without_token(conn)
 
 
 def add_or_update_customer(
@@ -355,6 +381,18 @@ def save_review(token, rating, review_text, is_negative):
             (rating, review_text, _now(), int(is_negative), token),
         )
     return True
+
+
+def add_qr_review(cafe_slug, phone, rating, review_text, is_negative):
+    """Save a review left through the cafe's permanent QR code."""
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO reviews (cafe_slug, phone, rating, review_text, created_at, is_negative)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (cafe_slug, phone, rating, review_text, _now(), int(is_negative)),
+        )
 
 
 def get_reviews(cafe_slug, view="all"):

@@ -25,6 +25,19 @@ def cafe_slug_type(value: str) -> str:
     return value
 
 
+def qr_image(url: str):
+    """A printable QR code picture for one web address."""
+    qr = qrcode.QRCode(
+        # High correction: still scans with up to about 30% of the code damaged.
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=12,  # pixels per square
+        border=4,     # white margin in squares; scanners need at least 4
+    )
+    qr.add_data(url)
+    qr.make(fit=True)  # pick the smallest QR version that fits the URL
+    return qr.make_image(fill_color="black", back_color="white")
+
+
 def make_qr(cafe_slug: str):
     """Save the QR code PNG and return (file path, encoded URL)."""
     load_dotenv(PROJECT_DIR / ".env")
@@ -34,18 +47,9 @@ def make_qr(cafe_slug: str):
         raise ValueError(f"BASE_URL must start with http:// or https://, not {base_url!r}")
     url = f"{base_url}/{cafe_slug}"
 
-    qr = qrcode.QRCode(
-        # High correction: still scans with up to about 30% of the code damaged.
-        error_correction=qrcode.constants.ERROR_CORRECT_H,
-        box_size=12,  # pixels per square
-        border=4,     # white margin in squares; scanners need at least 4
-    )
-    qr.add_data(url)
-    qr.make(fit=True)  # pick the smallest QR version that fits the URL
-
     OUTPUT_DIR.mkdir(exist_ok=True)
     path = OUTPUT_DIR / f"{cafe_slug}_qr.png"
-    qr.make_image(fill_color="black", back_color="white").save(path)
+    qr_image(url).save(path)
     return path, url
 
 
